@@ -13,6 +13,10 @@ wheels/
 # Naukri login session
 naukri_cookies.json
 
+# Per-company apply caps (count + last_applied date)
+company_apply_limits.json
+bot/company_apply_limits.json
+
 # Parsed resume (personal details), regenerated from resume_path on first backend start
 profile*.json
 
@@ -22,3 +26,6 @@ bot/test_apply_click.py
 bot/test_find_nopopup.py
 bot/debug_*.png
 debug_*.png
+
+# Generated HTML run reports
+reports/

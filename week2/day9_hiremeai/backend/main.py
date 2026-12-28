@@ -10,6 +10,7 @@ from typing import Literal
 import json
 import re
 import time
+import threading
 
 
 from read_file import read_resume
@@ -19,25 +20,59 @@ from resume_parser import resume_parser
 
 load_dotenv()
 my_api_key = os.getenv("GROQ_API_KEY")
+my_api_key_2 = (os.getenv("GROQ_API_KEY_2") or "").strip() or None
 
 if not my_api_key:
     raise ValueError('api key not found')
 
+_groq_keys = [my_api_key]
+if my_api_key_2 and my_api_key_2 != my_api_key:
+    _groq_keys.append(my_api_key_2)
+
+_key_lock = threading.Lock()
+_key_index = 0
+
+
+def get_client() -> Groq:
+    """Alternate GROQ_API_KEY / GROQ_API_KEY_2 per request; fall back to primary if no 2nd key."""
+    global _key_index
+    with _key_lock:
+        key = _groq_keys[_key_index % len(_groq_keys)]
+        slot = _key_index % len(_groq_keys)
+        _key_index += 1
+    print(f"[GROQ] using API key slot {slot + 1}/{len(_groq_keys)}")
+    return Groq(api_key=key)
+
+
+# Default client for startup (profile.json parse) and as a fallback
 client = Groq(api_key=my_api_key)
+print(f"[GROQ] {len(_groq_keys)} API key(s) loaded for request rotation")
 
 model='openai/gpt-oss-20b'
 
-resume_path = "/home/lp-399/Downloads/resume/pdfs/dheeraj_baghel_resume_12Sep.pdf"
-
-
+resume_path = "/home/lp-399/Downloads/resume/pdfs/dheeraj_baghel_resume_21Nov.pdf"
 
 file_path = "profile.json"
-if not os.path.exists(file_path):
-    with open(file_path, "w") as f:
-        resume_text = read_resume(resume_path)
-        raw_resume_text = resume_parser(client,model,resume_text)
-        raw_resume_text = json.loads(raw_resume_text)
-        json.dump(raw_resume_text, f)
+
+
+def _profile_needs_parse(profile_file: str, target_resume: str) -> bool:
+    if not os.path.exists(profile_file):
+        return True
+    try:
+        with open(profile_file, "r", encoding="utf-8") as f:
+            existing = json.load(f)
+        return existing.get("source_resume") != target_resume
+    except Exception:
+        return True
+
+
+if _profile_needs_parse(file_path, resume_path):
+    resume_text = read_resume(resume_path)
+    raw_resume_text = resume_parser(client, model, resume_text)
+    parsed_profile = json.loads(raw_resume_text)
+    parsed_profile["source_resume"] = resume_path
+    with open(file_path, "w", encoding="utf-8") as f:
+        json.dump(parsed_profile, f, indent=2)
    
 
 # resume_text = read_resume(resume_path)
@@ -71,14 +106,13 @@ Expected CTC: 10 LPA
 Offers in hand: No (interviews in pipeline)
 
 Notice period: 60 days (negotiable up to 45 days)
-Currently serving notice: Yes(for lwd calculate by adding 45 days to the current date)
-Last working day: 45 days from today (23 Nov 2026)
+Currently serving notice: Yes (for LWD calculate by adding 45 days to the current date)
 
-Total experience: Near about 2 years
-Total Data Engineer experience: Near about 2 years
+Total experience: ~2 years (~1.9 years full-time since Feb 2025 + 5 months internship Apr-Aug 2024, ~2.3 years including internship)
+Total Data Engineer experience: ~2 years
 Current role: Software Development Engineer, MfilterIt (Feb 2025 - Present)
 
-Tools used: Python, SQL, PySpark, Airflow, Databricks, Redshift, AWS, GCP, FastAPI, Flask, MySQL
+Tools used: Python, SQL, C/C++, PySpark, Apache Spark, Spark SQL, Databricks, Databricks Jobs, Auto Loader, Unity Catalog, Delta Lake, Medallion Architecture, Apache Kafka, Airflow, AWS (S3, Lambda, Glue, Athena, ECS, Kinesis, EC2), GCP (BigQuery, GCS, Cloud Run, Pub/Sub), MySQL, SQL Server, ClickHouse, MongoDB, Redis, ChromaDB, FastAPI, Flask, Pandas, Scrapy, BeautifulSoup, LangChain, LangGraph, Groq, Docker, Git, Linux, Playwright, Frida, HTTP Toolkit
 Agentic AI experience: Near about 1 year
 Snowflake experience: 0
 Snowflake Admin experience: 0
@@ -122,7 +156,7 @@ def ask_question(system_prompt:str,question:str):
 
     messages = [system_message,user_message]
     
-    response = client.chat.completions.create(model=model,messages=messages,stream=True)
+    response = get_client().chat.completions.create(model=model,messages=messages,stream=True)
 
     collected = []
     for chunk in response:
@@ -141,6 +175,9 @@ class ChatRequest(BaseModel):
 class ScoreRequest(BaseModel):
     job_description: str
     title: str = ""
+    experience: str = ""
+    location: str = ""
+    salary: str = ""
 
 class ScoreResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -255,7 +292,10 @@ def score_resume(request: ScoreRequest):
     with open(file_path, "r") as f:
         raw_resume_text = json.load(f)
 
-    print(f"\n[SCORE REQUEST] {request.title} (JD {len(request.job_description)} chars)")
+    print(
+        f"\n[SCORE REQUEST] {request.title} "
+        f"(Exp: {request.experience or 'not provided'} | JD {len(request.job_description)} chars)"
+    )
 
     # system_prompt = f"""
     #     You are an expert recruiter. Score how well this candidate matches the job.
@@ -316,17 +356,26 @@ def score_resume(request: ScoreRequest):
         - Count a skill only if it appears in the resume or personal information. Treat
         equivalent names as the same (JS = JavaScript, Postgres = PostgreSQL). Give partial
         credit for closely related tools.
-        - Use total experience from PERSONAL INFORMATION when stated; otherwise calculate
-        from resume date ranges. Count only relevant experience.
-        - If a must-have requirement is missing (core skill, minimum experience, location or
-        notice period conflict), cap the score at 60. Do not treat education-years template
-        fields as a must-have gap.
+        - Use total experience from PERSONAL INFORMATION (~2 years) and compare it strictly
+        against the job's required experience (both the "Required experience" header field
+        and any years-of-experience requirement mentioned inside the JD text).
+        - Experience scoring & caps:
+          * Candidate meets minimum required years (e.g., 0-3, 1-4, 2-5 yrs): full experience credit (25/25).
+          * Minimum required years is 1 year above candidate (e.g., 3-6 yrs): partial experience credit (10-15/25), cap total score at 65.
+          * Minimum required years is 2+ years above candidate (e.g., 4-7, 5+ yrs): major must-have gap -> experience score 0-5/25 and cap total score at 45.
+          * Always mention an experience shortfall in the reason when it lowers the score.
+        - If another must-have requirement is missing (core skill, location, or notice period
+        conflict), cap the score at 60. Do not treat education-years template fields as a
+        must-have gap.
         - Verdict bands: 85-100 strong match, 75-84 good match, 50-74 partial match, 0-49 weak match.
         - 75+ means the candidate should apply.
 
         ## Examples
-        JD requires Python, SQL, GCP, 3+ years. Resume has Python, SQL, 3 years, no GCP.
-        -> {{"score": 70, "verdict": "partial match", "reason": "Has Python, SQL, 3 yrs; missing GCP"}}
+        JD requires Python, SQL, GCP, 3+ years. Resume has Python, SQL, 2 years, no GCP.
+        -> {{"score": 58, "verdict": "partial match", "reason": "Has Python, SQL; missing GCP and 3+ yrs exp"}}
+
+        JD requires Python, SQL, PySpark, 5-8 years. Resume has Python, SQL, PySpark, 2 years.
+        -> {{"score": 45, "verdict": "weak match", "reason": "Skills match, but requires 5-8 yrs vs 2 yrs exp"}}
 
         JD is empty.
         -> {{"score": 0, "verdict": "weak match", "reason": "JD empty or unclear"}}
@@ -336,7 +385,10 @@ def score_resume(request: ScoreRequest):
         {
             "role": "user",
             "content": (
-                f"Job title: {request.title or 'Not provided'}\n\n"
+                f"Job title: {request.title or 'Not provided'}\n"
+                f"Required experience: {request.experience or 'Not provided in header (check JD text)'}\n"
+                f"Location: {request.location or 'Not provided'}\n"
+                f"Salary: {request.salary or 'Not provided'}\n\n"
                 f"Job description:\n{request.job_description}"
             ),
         },
@@ -352,7 +404,7 @@ def score_resume(request: ScoreRequest):
     last_error = None
     for attempt in range(1, SCORE_MAX_ATTEMPTS + 1):
         try:
-            response = client.chat.completions.create(
+            response = get_client().chat.completions.create(
                 model=model,
                 messages=messages,
                 response_format=response_format,

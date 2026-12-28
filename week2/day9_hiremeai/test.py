@@ -81,30 +81,42 @@ def main():
     print("========== END RESPONSE ==========")
 
 
-def test_email_report():
+def test_html_report():
     import csv
     from bot import main as bot
 
     company_site_csv = Path(__file__).parent / "bot" / bot.COMPANY_SITE_JOBS_FILE
-    with open(company_site_csv, newline="", encoding="utf-8") as f:
-        company_site_jobs = list(csv.DictReader(f))
+    applied_csv = Path(__file__).parent / "bot" / bot.APPLIED_JOBS_FILE
 
-    bot.SEND_REPORT_EMAIL = True
+    company_site_jobs = []
+    if company_site_csv.exists():
+        with open(company_site_csv, newline="", encoding="utf-8") as f:
+            company_site_jobs = list(csv.DictReader(f))
+
+    applied_jobs = []
+    if applied_csv.exists():
+        with open(applied_csv, newline="", encoding="utf-8") as f:
+            applied_jobs = list(csv.DictReader(f))
+
+    bot.OPEN_HTML_REPORT = True
     bot.COMPANY_SITE_JOBS_FILE = str(company_site_csv)
-    bot.APPLIED_JOBS_FILE = str(Path(__file__).parent / "bot" / bot.APPLIED_JOBS_FILE)
+    bot.APPLIED_JOBS_FILE = str(applied_csv)
 
     run = {
-        "counts": {"applied": 0, "skipped_company_site": len(company_site_jobs)},
-        "applied_jobs": [],
+        "counts": {
+            "applied": len(applied_jobs),
+            "skipped_company_site": len(company_site_jobs),
+        },
+        "applied_jobs": applied_jobs,
         "company_site_jobs": company_site_jobs,
-        "attempts": len(company_site_jobs),
+        "attempts": len(applied_jobs) + len(company_site_jobs),
         "pages_visited": 1,
     }
-    bot.email_run_report(run)
+    bot.open_run_report(run)
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["email"]:
-        test_email_report()
+    if sys.argv[1:] in (["report"], ["email"]):
+        test_html_report()
     else:
         main()

@@ -1,11 +1,14 @@
 import argparse
 import re
+import shutil
+import socket
+import subprocess
 import time
 import os
 import sys
 import csv
 import json
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 import traceback
 import urllib.parse
@@ -31,9 +34,12 @@ from selenium.common.exceptions import (
 from webdriver_manager.chrome import ChromeDriverManager
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from utils.mailer import send_job_report
+from utils.report import save_and_open_job_report
 HEADLESS_MODE = False
-BROWSER_SCALE = 0.80  # Chrome launch scale; window stays maximized
+BROWSER_SCALE = 0.80  # Chrome UI/page zoom scale
+BROWSER_SCREEN_COVERAGE = 0.75  # Fraction of screen width & height (0.75 = 75% of screen)
+BROWSER_WINDOW_SIZE = None  # Optional explicit (width, height) in px; overrides BROWSER_SCREEN_COVERAGE
+BROWSER_WINDOW_POSITION = None  # Optional (x, y) in px, e.g. (0, 0); None lets OS place it
 
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
@@ -60,9 +66,12 @@ SCORE_FILTER_ENABLED = True # Turn this on to score resume vs JD and apply only 
 MIN_MATCH_SCORE = 55 # Minimum score to apply to a job
 
 EXCLUDED_COMPANIES = ['infosys','mfilterit'] # Companies to skip. Matched case-insensitively as a substring, so "infosys" also skips "Infosys Limited". Leave empty to process all.
+MAX_APPLIES_PER_COMPANY = 5  # Cap successful applies per company (0 = no cap).
+COMPANY_CAP_COOLDOWN_DAYS = 2  # After hitting the cap, allow again once this many calendar days have passed.
+COMPANY_APPLY_LIMITS_FILE = "company_apply_limits.json"  # {company_key: {count, last_applied}}
 COMPANY_SITE_JOBS_FILE = "company_site_jobs.csv" # Jobs that pass the score check but only offer "Apply on company site".
 APPLIED_JOBS_FILE = "applied_jobs.csv" # Jobs the bot applied to, same columns as COMPANY_SITE_JOBS_FILE.
-SEND_REPORT_EMAIL = True # Email a run summary with both CSVs attached when the bot finishes.
+OPEN_HTML_REPORT = True # Save an HTML run summary and open it in the browser when the bot finishes.
 LOCATION_FILTER_ENABLED = False # True: tick the LOCATIONS below in the sidebar. False: search all locations.
 
 LOCATIONS = {
@@ -80,13 +89,153 @@ TEST_JOB_URLS = []
 # =========================================================
 # Driver setup
 # =========================================================
+def _installed_chrome_major():
+    for binary in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+        path = shutil.which(binary)
+        if not path:
+            continue
+        try:
+            out = subprocess.check_output([path, "--version"], text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        match = re.search(r"(\d+)\.", out)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def _cached_chromedriver():
+    """Newest on-disk chromedriver for this Chrome major.
+
+    ChromeDriverManager asks googlechromelabs.github.io for the version before
+    it uses the cache. That lookup prefers IPv6 here and the handshake never
+    finishes, so startup hangs with no further output.
+    """
+    root = Path.home() / ".wdm" / "drivers" / "chromedriver" / "linux64"
+    if not root.is_dir():
+        return None
+    major = _installed_chrome_major()
+    candidates = []
+    for binary in root.glob("*/chromedriver-linux64/chromedriver"):
+        version = binary.parents[1].name
+        parts = version.split(".")
+        if not parts[0].isdigit():
+            continue
+        if major is not None and int(parts[0]) != major:
+            continue
+        if not os.access(binary, os.X_OK):
+            continue
+        candidates.append((tuple(int(part) if part.isdigit() else 0 for part in parts), binary))
+    if not candidates:
+        return None
+    candidates.sort()
+    return str(candidates[-1][1])
+
+
+def _install_chromedriver_over_ipv4():
+    original = socket.getaddrinfo
+
+    def getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        if family == socket.AF_UNSPEC:
+            family = socket.AF_INET
+        return original(host, port, family, type, proto, flags)
+
+    socket.getaddrinfo = getaddrinfo
+    try:
+        return ChromeDriverManager().install()
+    finally:
+        socket.getaddrinfo = original
+
+
+def _detect_screen_size():
+    """Return the primary display resolution (width, height) in physical pixels."""
+    if sys.platform.startswith("linux"):
+        if shutil.which("xrandr") and os.environ.get("DISPLAY"):
+            try:
+                out = subprocess.check_output(["xrandr", "--current"], text=True, timeout=5)
+                for pattern in (
+                    r"\bconnected\s+primary\s+(\d+)x(\d+)",
+                    r"\bconnected\s+(\d+)x(\d+)\+",
+                    r"^\s+(\d+)x(\d+)\s+.*\*",
+                ):
+                    match = re.search(pattern, out, re.MULTILINE)
+                    if match:
+                        return int(match.group(1)), int(match.group(2))
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+        for status_path in sorted(Path("/sys/class/drm").glob("card*-*/status")):
+            try:
+                if status_path.read_text().strip() != "connected":
+                    continue
+                modes_path = status_path.with_name("modes")
+                first_mode = modes_path.read_text().splitlines()[0].strip()
+                match = re.match(r"^(\d+)x(\d+)$", first_mode)
+                if match:
+                    return int(match.group(1)), int(match.group(2))
+            except (OSError, IndexError):
+                continue
+
+    elif sys.platform == "win32":
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            w, h = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+            if w > 0 and h > 0:
+                return int(w), int(h)
+        except Exception:
+            pass
+
+    return 1920, 1080
+
+
+def _resolve_browser_window_size():
+    """Return (dip_width, dip_height, target_px_w, target_px_h, screen_size)."""
+    screen_size = _detect_screen_size()
+    if BROWSER_WINDOW_SIZE:
+        target_w, target_h = BROWSER_WINDOW_SIZE
+    elif BROWSER_SCREEN_COVERAGE:
+        target_w = int(round(screen_size[0] * BROWSER_SCREEN_COVERAGE))
+        target_h = int(round(screen_size[1] * BROWSER_SCREEN_COVERAGE))
+    else:
+        return None
+
+    scale = BROWSER_SCALE or 1.0
+    # Chrome interprets --window-size in DIPs and multiplies by --force-device-scale-factor.
+    dip_w = int(round(target_w / scale))
+    dip_h = int(round(target_h / scale))
+    return dip_w, dip_h, target_w, target_h, screen_size
+
+
 def create_driver():
     options = Options()
-    options.add_argument("--start-maximized")
+    if HEADLESS_MODE:
+        options.add_argument("--headless=new")
+    resolved = _resolve_browser_window_size()
+    if resolved:
+        dip_w, dip_h, target_w, target_h, (screen_w, screen_h) = resolved
+        options.add_argument(f"--window-size={dip_w},{dip_h}")
+        print(
+            f"Browser window: {target_w}x{target_h} px "
+            f"(screen {screen_w}x{screen_h}, scale {BROWSER_SCALE})"
+        )
+    if BROWSER_WINDOW_POSITION:
+        x, y = BROWSER_WINDOW_POSITION
+        options.add_argument(f"--window-position={x},{y}")
     options.add_argument(f"--force-device-scale-factor={BROWSER_SCALE}")
     options.add_argument("--disable-blink-features=AutomationControlled")
+    # Keep the bot running at normal speed when covered behind other windows.
+    options.add_argument("--disable-backgrounding-occluded-windows")
+    options.add_argument("--disable-renderer-backgrounding")
+    options.add_argument("--disable-background-timer-throttling")
+    driver_path = _cached_chromedriver()
+    if driver_path:
+        print(f"Using cached chromedriver: {driver_path}")
+    else:
+        print("No cached chromedriver for this Chrome; downloading over IPv4")
+        driver_path = _install_chromedriver_over_ipv4()
     return webdriver.Chrome(
-        service=Service(ChromeDriverManager().install()),
+        service=Service(driver_path),
         options=options,
     )
 
@@ -454,13 +603,47 @@ def apply_freshness_filter(driver, days=1):
 # =========================================================
 # Experience filter (results-page rc-slider, not a dropdown)
 # =========================================================
-EXPERIENCE_FILTER_SECTION_XPATH = (
-    "//div[contains(@class,'styles_filterHeading')]"
-    "//span[normalize-space()='Experience']"
-    "/ancestor::div[contains(@class,'styles_filterContainer')][1]"
-)
+EXPERIENCE_FILTER_SECTION_XPATHS = [
+    (
+        "//div[contains(@class,'styles_filterHeading')]"
+        "//span[normalize-space()='Experience']"
+        "/ancestor::div[contains(@class,'styles_filterContainer')][1]"
+    ),
+    (
+        "//*[contains(@class,'filterHeading')]"
+        "//*[normalize-space()='Experience']"
+        "/ancestor::div[contains(@class,'filterContainer') or contains(@class,'filter-container')][1]"
+    ),
+    (
+        "//*[normalize-space()='Experience']"
+        "/ancestor::div[.//*[contains(@class,'rc-slider') or contains(@class,'handle')]][1]"
+    ),
+]
+EXPERIENCE_FILTER_SECTION_XPATH = EXPERIENCE_FILTER_SECTION_XPATHS[0]
 EXPERIENCE_MIN_YEARS = 0
 EXPERIENCE_MAX_YEARS = 30
+
+
+def _experience_in_url(driver, years):
+    try:
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(driver.current_url).query)
+        vals = qs.get("experience") or []
+        return any(v.strip() == str(years) for v in vals)
+    except Exception:
+        return False
+
+
+def _find_experience_filter_section(driver, timeout=0):
+    def _locate(_driver):
+        for xpath in EXPERIENCE_FILTER_SECTION_XPATHS:
+            els = _driver.find_elements(By.XPATH, xpath)
+            if els:
+                return els[0]
+        return None
+
+    if timeout > 0:
+        return WebDriverWait(driver, timeout).until(_locate)
+    return _locate(driver)
 
 
 def _read_experience_slider_value(filter_section):
@@ -522,32 +705,45 @@ def _move_slider_via_drag(driver, filter_section, handle, current_value, target_
 
 
 def verify_experience_filter(driver, years):
-    ok = False
     try:
-        filter_section = driver.find_element(By.XPATH, EXPERIENCE_FILTER_SECTION_XPATH)
-        _, label = _read_experience_slider_value(filter_section)
-        print(f"  Experience slider now reads: '{label}'")
-        ok = label == str(years)
-        if not ok:
-            print("  WARNING: experience slider value does not match target")
+        filter_section = _find_experience_filter_section(driver)
+        if filter_section is not None:
+            _, label = _read_experience_slider_value(filter_section)
+            print(f"  Experience slider now reads: '{label}'")
+            ok = label == str(years)
+            if not ok:
+                print("  WARNING: experience slider value does not match target")
+            return ok
     except NoSuchElementException:
-        print("  Could not read experience slider value back")
-    return ok
+        pass
+
+    if _experience_in_url(driver, years):
+        print(f"  Experience slider not in DOM, but URL confirms experience={years}")
+        return True
+
+    print("  Could not read experience slider value back")
+    return False
 
 
 def apply_experience_filter(driver, years=2):
-    wait = WebDriverWait(driver, 15)
+    # Scroll to top so the Experience slider near the top of the sidebar is rendered/reachable.
+    try:
+        driver.execute_script("window.scrollTo(0, 0);")
+        time.sleep(0.3)
+    except Exception:
+        pass
+
+    url_has_exp = _experience_in_url(driver, years)
+    wait_seconds = 4 if url_has_exp else 15
 
     try:
-        filter_section = wait.until(
-            EC.presence_of_element_located((By.XPATH, EXPERIENCE_FILTER_SECTION_XPATH))
-        )
+        filter_section = _find_experience_filter_section(driver, timeout=wait_seconds)
         driver.execute_script("arguments[0].scrollIntoView({block:'center'});", filter_section)
         time.sleep(0.5)
 
         _ensure_experience_filter_expanded(driver, filter_section)
 
-        filter_section = driver.find_element(By.XPATH, EXPERIENCE_FILTER_SECTION_XPATH)
+        filter_section = _find_experience_filter_section(driver) or filter_section
         handle, current_label = _read_experience_slider_value(filter_section)
         current_value = int(current_label) if current_label.isdigit() else EXPERIENCE_MIN_YEARS
         print(f"  Experience slider currently at {current_value} yr(s), target {years} yr(s)")
@@ -567,7 +763,7 @@ def apply_experience_filter(driver, years=2):
             return True
 
         print("  Slider did not reach target via keyboard — trying drag fallback")
-        filter_section = driver.find_element(By.XPATH, EXPERIENCE_FILTER_SECTION_XPATH)
+        filter_section = _find_experience_filter_section(driver) or filter_section
         handle, current_label = _read_experience_slider_value(filter_section)
         current_value = int(current_label) if current_label.isdigit() else EXPERIENCE_MIN_YEARS
 
@@ -578,10 +774,16 @@ def apply_experience_filter(driver, years=2):
         return verify_experience_filter(driver, years)
 
     except TimeoutException:
+        if _experience_in_url(driver, years):
+            print(f"  Experience slider not in DOM; keeping experience={years} from URL")
+            return True
         print("Could not find the Experience slider filter")
         driver.save_screenshot("debug_experience_filter_not_found.png")
         return False
     except NoSuchElementException:
+        if _experience_in_url(driver, years):
+            print(f"  Experience slider markup changed; keeping experience={years} from URL")
+            return True
         print("Experience filter markup did not match expected structure")
         driver.save_screenshot("debug_experience_filter_markup.png")
         return False
@@ -676,19 +878,51 @@ def open_page(driver, page):
     return True
 
 
-def go_to_next_page(driver, next_page):
-    """
-    Prefer clicking Naukri's 'Next' control so all filter state
-    (locations, experience, freshness) carries over.
-    Falls back to loading the page URL directly and re-applying filters.
-    """
-    next_selectors = [
-        "//a[contains(@class,'styles_btn-secondary') and .//span[normalize-space()='Next']]",
-        "//a[normalize-space()='Next']",
-        "//span[normalize-space()='Next']/parent::a",
-    ]
+NEXT_PAGE_SELECTORS = [
+    "//a[contains(@class,'styles_btn-secondary') and .//span[normalize-space()='Next']]",
+    "//a[normalize-space()='Next']",
+    "//span[normalize-space()='Next']/parent::a",
+]
 
-    for xpath in next_selectors:
+
+def get_next_page_url(driver):
+    """Return the href of Naukri's 'Next' link on the current results page, if any."""
+    for xpath in NEXT_PAGE_SELECTORS:
+        try:
+            for btn in driver.find_elements(By.XPATH, xpath):
+                if btn.is_displayed() and btn.is_enabled():
+                    href = (btn.get_attribute("href") or "").strip()
+                    if href.startswith(("http://", "https://")):
+                        return href
+        except Exception:
+            continue
+    return None
+
+
+def go_to_next_page(driver, next_page, next_page_url=None, search_page_url=None):
+    """
+    Advance to the next search results page while preserving active filters.
+    Uses the captured 'Next' URL when available (single-tab, no focus steal),
+    then falls back to returning to search_page_url and clicking 'Next',
+    and finally to loading the page URL directly and re-applying filters.
+    """
+    if next_page_url:
+        print(f"\n########## PAGE {next_page} (via Next URL) ##########")
+        print("Opening:", next_page_url)
+        driver.get(next_page_url)
+        time.sleep(5)
+        count = load_all_jobs_on_page(driver)
+        print("  Current URL:", driver.current_url)
+        if count > 0:
+            return True
+        print("  Next URL led to an empty page")
+        return False
+
+    if search_page_url and driver.current_url != search_page_url:
+        driver.get(search_page_url)
+        time.sleep(5)
+
+    for xpath in NEXT_PAGE_SELECTORS:
         try:
             btns = driver.find_elements(By.XPATH, xpath)
             for btn in btns:
@@ -1628,11 +1862,129 @@ def is_company_excluded(company):
     return any(ex.strip().lower() in name for ex in EXCLUDED_COMPANIES if ex.strip())
 
 
+def company_key(company):
+    """Normalize company names so 'Soul AI' and 'soul.ai' share one apply bucket."""
+    name = (company or "").lower().strip()
+    return re.sub(r"[^a-z0-9]+", "", name)
+
+
+def load_company_apply_limits(path=COMPANY_APPLY_LIMITS_FILE):
+    """Load {company_key: {count, last_applied}} from JSON. Empty dict if missing."""
+    file_path = Path(path)
+    if not file_path.exists():
+        return {}
+    try:
+        with file_path.open(encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            print(f"  Warning: {file_path} is not a JSON object — starting fresh")
+            return {}
+        limits = {}
+        for key, entry in data.items():
+            if not key or not isinstance(entry, dict):
+                continue
+            try:
+                count = max(0, int(entry.get("count", 0) or 0))
+            except (TypeError, ValueError):
+                count = 0
+            last_applied = str(entry.get("last_applied") or "").strip()
+            limits[str(key)] = {"count": count, "last_applied": last_applied}
+        return limits
+    except Exception:
+        print(f"  Warning: could not read company apply limits from {file_path}")
+        traceback.print_exc()
+        return {}
+
+
+def save_company_apply_limits(limits, path=COMPANY_APPLY_LIMITS_FILE):
+    """Persist the in-memory company apply limits dict to JSON."""
+    file_path = Path(path)
+    try:
+        with file_path.open("w", encoding="utf-8") as f:
+            json.dump(limits, f, indent=2, sort_keys=True)
+    except Exception:
+        print(f"  Warning: could not save company apply limits to {file_path}")
+        traceback.print_exc()
+
+
+def company_apply_count(run, company):
+    key = company_key(company)
+    if not key:
+        return 0
+    entry = run.get("company_apply_counts", {}).get(key) or {}
+    try:
+        return int(entry.get("count", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _days_since_last_applied(entry):
+    raw = str((entry or {}).get("last_applied") or "").strip()
+    if not raw:
+        return None
+    try:
+        last = datetime.strptime(raw, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+    return (date.today() - last).days
+
+
+def is_company_at_apply_cap(run, company):
+    """
+    True when this company is over the per-run/per-window apply cap.
+    If over cap but last_applied is >= COMPANY_CAP_COOLDOWN_DAYS ago, reset count to 0 and allow.
+    """
+    if MAX_APPLIES_PER_COMPANY <= 0:
+        return False
+    key = company_key(company)
+    if not key:
+        return False
+
+    limits = run.setdefault("company_apply_counts", {})
+    entry = limits.get(key)
+    if not entry:
+        return False
+
+    count = company_apply_count(run, company)
+    if count < MAX_APPLIES_PER_COMPANY:
+        return False
+
+    days = _days_since_last_applied(entry)
+    if days is None or days >= COMPANY_CAP_COOLDOWN_DAYS:
+        age = "unknown" if days is None else f"{days}"
+        print(
+            f"  Company apply cap cooled down ({age} day(s) since last apply, "
+            f"need {COMPANY_CAP_COOLDOWN_DAYS}) — resetting counter"
+        )
+        entry = dict(entry)
+        entry["count"] = 0
+        limits[key] = entry
+        return False
+
+    return True
+
+
+def note_company_applied(run, company):
+    """Increment company apply count, stamp today's date, and persist JSON."""
+    key = company_key(company)
+    if not key:
+        return
+    limits = run.setdefault("company_apply_counts", {})
+    entry = dict(limits.get(key) or {"count": 0, "last_applied": ""})
+    try:
+        entry["count"] = int(entry.get("count", 0) or 0) + 1
+    except (TypeError, ValueError):
+        entry["count"] = 1
+    entry["last_applied"] = date.today().isoformat()
+    limits[key] = entry
+    save_company_apply_limits(limits)
+
+
 # =========================================================
 # Resume vs JD score
 # =========================================================
 class GroqRateLimitExceeded(Exception):
-    """Raised when Groq's daily token limit is hit; the run should stop and email."""
+    """Raised when Groq's daily token limit is hit; the run should stop and generate the report."""
 
 
 def _http_error_body(exc):
@@ -1687,10 +2039,81 @@ def get_job_description(driver):
         return ""
 
 
-def score_resume_against_jd(title, job_description):
+def _first_nonempty_text(driver, selectors):
+    for selector in selectors:
+        try:
+            for el in driver.find_elements(By.CSS_SELECTOR, selector):
+                text = (el.text or "").strip()
+                if text:
+                    return re.sub(r"\s+", " ", text)
+        except StaleElementReferenceException:
+            continue
+    return ""
+
+
+def get_job_header_meta(driver):
+    """Extract experience range, location, and salary from Naukri's #job_header card."""
+    experience = _first_nonempty_text(
+        driver,
+        (
+            "#job_header [class*='jhc__exp']",
+            "#job_header [class*='exp']",
+            "[class*='jhc__exp']",
+        ),
+    )
+    location = _first_nonempty_text(
+        driver,
+        (
+            "#job_header [class*='jhc__location']",
+            "#job_header [class*='loc']",
+            "[class*='jhc__location']",
+        ),
+    )
+    salary = _first_nonempty_text(
+        driver,
+        (
+            "#job_header [class*='jhc__salary']",
+            "#job_header [class*='salary']",
+            "[class*='jhc__salary']",
+        ),
+    )
+
+    if not experience:
+        try:
+            header_text = (driver.find_element(By.ID, "job_header").text or "")
+            match = re.search(
+                r"\b(\d+\s*(?:[-–]|to)\s*\d+\s*(?:years?|yrs?)|\d+\+?\s*(?:years?|yrs?))\b",
+                header_text,
+                re.IGNORECASE,
+            )
+            if match:
+                experience = re.sub(r"\s+", " ", match.group(1)).strip()
+        except Exception:
+            pass
+
+    if not experience:
+        # Naukri job URLs encode experience like "...-2-to-5-years-..."
+        try:
+            url_match = re.search(r"-(\d+)-to-(\d+)-years-", driver.current_url or "", re.IGNORECASE)
+            if url_match:
+                experience = f"{url_match.group(1)} - {url_match.group(2)} years"
+        except Exception:
+            pass
+
+    return {
+        "experience": experience,
+        "location": location,
+        "salary": salary,
+    }
+
+
+def score_resume_against_jd(title, job_description, experience="", location="", salary=""):
     payload = json.dumps({
         "title": title,
         "job_description": job_description,
+        "experience": experience,
+        "location": location,
+        "salary": salary,
     }).encode("utf-8")
     request = urllib.request.Request(
         SCORE_API_URL,
@@ -1736,8 +2159,18 @@ def should_apply_by_score(driver, title):
         print("  Could not read job description — skipping")
         return False, None
 
-    print(f"  Scoring resume against JD ({len(jd)} chars)")
-    result = score_resume_against_jd(title, jd)
+    meta = get_job_header_meta(driver)
+    print(
+        f"  Scoring resume against JD ({len(jd)} chars) | "
+        f"Exp: {meta['experience'] or 'unknown'} | Loc: {meta['location'] or 'unknown'}"
+    )
+    result = score_resume_against_jd(
+        title,
+        jd,
+        experience=meta["experience"],
+        location=meta["location"],
+        salary=meta["salary"],
+    )
     score = result["score"]
     verdict = result["verdict"]
     print(f"  Match score: {score}/100 ({verdict})")
@@ -1753,7 +2186,7 @@ JOB_CSV_FIELDS = ["saved_at", "title", "company", "score", "verdict", "reason", 
 
 
 def save_job_row(csv_file, title, company, href, score_result):
-    """Append a job to csv_file, once per URL. Returns the job row either way."""
+    """Append a job to csv_file, once per URL. Returns (row, is_new)."""
     score_result = score_result or {}
     row = {
         "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
@@ -1771,7 +2204,7 @@ def save_job_row(csv_file, title, company, href, score_result):
         with path.open(newline="", encoding="utf-8") as f:
             if any(saved.get("url") == href for saved in csv.DictReader(f)):
                 print(f"  Job already saved in {path}")
-                return row
+                return row, False
 
     with path.open("a", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=JOB_CSV_FIELDS)
@@ -1779,19 +2212,19 @@ def save_job_row(csv_file, title, company, href, score_result):
             writer.writeheader()
         writer.writerow(row)
     print(f"  Saved job to {path}")
-    return row
+    return row, True
 
 
 def save_company_site_job(run, title, company, href, score_result):
-    run["company_site_jobs"].append(
-        save_job_row(COMPANY_SITE_JOBS_FILE, title, company, href, score_result)
-    )
+    row, _ = save_job_row(COMPANY_SITE_JOBS_FILE, title, company, href, score_result)
+    run["company_site_jobs"].append(row)
 
 
 def save_applied_job(run, title, company, href, score_result):
-    run["applied_jobs"].append(
-        save_job_row(APPLIED_JOBS_FILE, title, company, href, score_result)
-    )
+    row, is_new = save_job_row(APPLIED_JOBS_FILE, title, company, href, score_result)
+    run["applied_jobs"].append(row)
+    if is_new:
+        note_company_applied(run, company)
 
 
 # =========================================================
@@ -1800,17 +2233,15 @@ def save_applied_job(run, title, company, href, score_result):
 def apply_to_single_job(driver, run, title, href, wait_timeout=20):
     """
     Returns one of: "applied", "skipped_company_site", "skipped_questions",
-    "skipped_low_score", "skipped_excluded_company", "failed". Jobs with screening questions are filled
-    via /chat_naukari. If SCORE_FILTER_ENABLED, applies only when score >= MIN_MATCH_SCORE.
+    "skipped_low_score", "skipped_excluded_company", "skipped_company_cap",
+    "failed". Jobs with screening questions are filled via /chat_naukari.
+    If SCORE_FILTER_ENABLED, applies only when score >= MIN_MATCH_SCORE.
+
+    Navigates in the existing tab (driver.get) instead of opening/switching
+    tabs, so Chrome does not pull OS window focus away while you work.
     """
-    original_window = driver.current_window_handle
-
     try:
-        driver.execute_script("window.open(arguments[0]);", href)
-        time.sleep(1)
-
-        new_window = [h for h in driver.window_handles if h != original_window][-1]
-        driver.switch_to.window(new_window)
+        driver.get(href)
 
         wait = WebDriverWait(driver, wait_timeout)
         wait.until(EC.presence_of_element_located((By.ID, "job_header")))
@@ -1822,6 +2253,14 @@ def apply_to_single_job(driver, run, title, href, wait_timeout=20):
         if EXCLUDED_COMPANIES and is_company_excluded(company):
             print("  Skipping: company is in exclude list")
             return "skipped_excluded_company"
+
+        if is_company_at_apply_cap(run, company):
+            used = company_apply_count(run, company)
+            print(
+                f"  Skipping: already applied to {used}/{MAX_APPLIES_PER_COMPANY} "
+                f"jobs at this company (cooldown {COMPANY_CAP_COOLDOWN_DAYS} day(s))"
+            )
+            return "skipped_company_cap"
 
         score_ok, score_result = should_apply_by_score(driver, title)
         if not score_ok:
@@ -1914,12 +2353,16 @@ def apply_to_single_job(driver, run, title, href, wait_timeout=20):
         return "failed"
 
     finally:
+        # Only touch window handles if a job/apply click unexpectedly spawned an extra tab.
         try:
-            if driver.current_window_handle != original_window:
-                driver.close()
-            driver.switch_to.window(original_window)
+            handles = driver.window_handles
+            if len(handles) > 1:
+                for extra in handles[1:]:
+                    driver.switch_to.window(extra)
+                    driver.close()
+                driver.switch_to.window(handles[0])
         except Exception:
-            print("  Warning: could not cleanly close job tab")
+            print("  Warning: could not cleanly close extra tab")
 
 
 # =========================================================
@@ -1933,25 +2376,41 @@ def apply_jobs(driver):
         "skipped_questions": 0,
         "skipped_low_score": 0,
         "skipped_excluded_company": 0,
+        "skipped_company_cap": 0,
         "skipped_already_applied": 0,
         "failed": 0,
     }
+
+    company_apply_counts = load_company_apply_limits(COMPANY_APPLY_LIMITS_FILE)
+    if MAX_APPLIES_PER_COMPANY > 0:
+        print(
+            f"Company apply limits: cap {MAX_APPLIES_PER_COMPANY}/company, "
+            f"cooldown {COMPANY_CAP_COOLDOWN_DAYS} day(s), "
+            f"{len(company_apply_counts)} compan"
+            f"{'ies' if len(company_apply_counts) != 1 else 'y'} tracked"
+        )
 
     run = {
         "counts": counts,
         "applied_jobs": [],
         "company_site_jobs": [],
+        "company_apply_counts": company_apply_counts,
         "attempts": 0,
         "pages_visited": 1,
     }
     page = 1
 
     try:
+        page_jobs = get_job_links(driver)
+        next_page_url = None if TEST_JOB_URLS else get_next_page_url(driver)
+        search_page_url = driver.current_url
+
         while counts["applied"] < MAX_JOBS_TO_APPLY and run["attempts"] < MAX_JOBS_TO_CHECK:
-            job_links = get_job_links(driver)
-            remaining = [(t, h) for (t, h) in job_links if h not in attempted]
+            remaining = [(t, h) for (t, h) in page_jobs if h not in attempted]
 
             if not remaining:
+                if TEST_JOB_URLS:
+                    break
                 if run["pages_visited"] >= MAX_PAGES:
                     print(f"\nReached MAX_PAGES ({MAX_PAGES}). Stopping.")
                     break
@@ -1960,12 +2419,19 @@ def apply_jobs(driver):
                 run["pages_visited"] += 1
                 print(f"\nPage exhausted — moving to page {page}")
 
-                if not go_to_next_page(driver, page):
+                if not go_to_next_page(
+                    driver,
+                    page,
+                    next_page_url=next_page_url,
+                    search_page_url=search_page_url,
+                ):
                     print("Could not load another page. Stopping.")
                     break
 
-                job_links = get_job_links(driver)
-                remaining = [(t, h) for (t, h) in job_links if h not in attempted]
+                page_jobs = get_job_links(driver)
+                next_page_url = get_next_page_url(driver)
+                search_page_url = driver.current_url
+                remaining = [(t, h) for (t, h) in page_jobs if h not in attempted]
 
                 if not remaining:
                     print("New page had no unseen jobs. Stopping.")
@@ -1984,7 +2450,7 @@ def apply_jobs(driver):
 
     except GroqRateLimitExceeded as exc:
         print("\n===== GROQ RATE LIMIT =====")
-        print("Daily token limit hit — stopping the run and sending the report email.")
+        print("Daily token limit hit — stopping the run and generating the HTML report.")
         print(f"Detail: {exc}")
 
     finally:
@@ -1993,21 +2459,22 @@ def apply_jobs(driver):
         print(f"Skipped (company site): {counts['skipped_company_site']}")
         print(f"Skipped (low score):    {counts['skipped_low_score']}")
         print(f"Skipped (excluded co.): {counts['skipped_excluded_company']}")
+        print(f"Skipped (company cap):  {counts['skipped_company_cap']}")
         print(f"Skipped (already appl): {counts['skipped_already_applied']}")
         print(f"Skipped (questions):    {counts['skipped_questions']}")
         print(f"Failed:                 {counts['failed']}")
         print(f"Total attempts:         {run['attempts']}")
         print(f"Pages visited:          {run['pages_visited']}")
-        email_run_report(run)
+        open_run_report(run)
 
     return run
 
 
-def email_run_report(run):
-    if not SEND_REPORT_EMAIL or run["attempts"] == 0:
+def open_run_report(run):
+    if not OPEN_HTML_REPORT or run["attempts"] == 0:
         return
     try:
-        send_job_report(
+        return save_and_open_job_report(
             run["counts"],
             run["applied_jobs"],
             run["company_site_jobs"],
@@ -2017,7 +2484,7 @@ def email_run_report(run):
             applied_csv=APPLIED_JOBS_FILE,
         )
     except Exception:
-        print("Could not send report email:")
+        print("Could not generate/open HTML report:")
         traceback.print_exc()
 
  

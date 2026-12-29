@@ -29,3 +29,9 @@ debug_*.png
 
 # Generated HTML run reports
 reports/
+
+# Persistent Chrome profiles, saved session cookies, multi-platform bot logs & Q&A audit logs
+bots/.chrome_profile/
+bots/*_cookies.json
+bots/*.csv
+logs/

@@ -907,6 +907,15 @@ def go_to_next_page(driver, next_page, next_page_url=None, search_page_url=None)
     and finally to loading the page URL directly and re-applying filters.
     """
     if next_page_url:
+        # Preserve active query filters (jobAge, experience, k) if Naukri's Next link stripped them
+        parsed = urllib.parse.urlparse(next_page_url)
+        q = urllib.parse.parse_qs(parsed.query)
+        if "jobAge" not in q or "experience" not in q:
+            q.setdefault("k", [SEARCH_KEYWORD])
+            q["jobAge"] = [str(FRESHNESS_DAYS)]
+            q["experience"] = [str(EXPERIENCE_YEARS)]
+            new_query = urllib.parse.urlencode(q, doseq=True, quote_via=urllib.parse.quote)
+            next_page_url = urllib.parse.urlunparse(parsed._replace(query=new_query))
         print(f"\n########## PAGE {next_page} (via Next URL) ##########")
         print("Opening:", next_page_url)
         driver.get(next_page_url)
@@ -2183,11 +2192,109 @@ def should_apply_by_score(driver, title):
 
 
 JOB_CSV_FIELDS = ["saved_at", "title", "company", "score", "verdict", "reason", "url"]
+COMPANY_SITE_CSV_FIELDS = JOB_CSV_FIELDS + ["company_site_url", "ats_type"]
 
 
-def save_job_row(csv_file, title, company, href, score_result):
+def _detect_ats_type(url):
+    host = urllib.parse.urlparse((url or "").strip()).netloc.lower()
+    if not host or "naukri.com" in host:
+        return ""
+    if "greenhouse.io" in host:
+        return "greenhouse"
+    if "lever.co" in host:
+        return "lever"
+    if "ashbyhq.com" in host:
+        return "ashby"
+    return "unsupported"
+
+
+def extract_company_site_url(driver, wait_seconds=5.0):
+    """Click 'Apply on company site' on Naukri, grab redirected external URL, and close extra tab."""
+    original_handles = list(driver.window_handles)
+    original_handle = original_handles[0]
+    btns = [
+        b
+        for b in driver.find_elements(
+            By.XPATH,
+            "//button[@id='company-site-button'] "
+            "| //button[contains(translate(., 'COMPANY SITE', 'company site'), 'company site')] "
+            "| //a[contains(translate(., 'COMPANY SITE', 'company site'), 'company site')]",
+        )
+        if b.is_displayed()
+    ]
+    if not btns:
+        return ""
+
+    btn = btns[0]
+    for attr in ("href", "data-href"):
+        val = (btn.get_attribute(attr) or "").strip()
+        if val.startswith("http") and "naukri.com" not in val.lower():
+            return val
+
+    resolved = ""
+    try:
+        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", btn)
+        time.sleep(0.3)
+        driver.execute_script("arguments[0].click();", btn)
+
+        deadline = time.time() + wait_seconds
+        new_handle = None
+        while time.time() < deadline:
+            cur_handles = list(driver.window_handles)
+            extras = [h for h in cur_handles if h not in original_handles]
+            if extras:
+                new_handle = extras[-1]
+                break
+            time.sleep(0.3)
+
+        if new_handle:
+            driver.switch_to.window(new_handle)
+            # Wait briefly for redirect off naukri.com / about:blank
+            while time.time() < deadline + 2.0:
+                cur_url = (driver.current_url or "").strip()
+                if cur_url.startswith("http") and "naukri.com" not in cur_url.lower():
+                    resolved = cur_url
+                    break
+                time.sleep(0.3)
+            if not resolved:
+                cur_url = (driver.current_url or "").strip()
+                if cur_url.startswith("http") and "naukri.com" not in cur_url.lower():
+                    resolved = cur_url
+            driver.close()
+            driver.switch_to.window(original_handle)
+    except Exception as e:
+        print(f"  Could not extract external company site URL: {e}")
+        try:
+            for extra in list(driver.window_handles)[1:]:
+                driver.switch_to.window(extra)
+                driver.close()
+            driver.switch_to.window(original_handle)
+        except Exception:
+            pass
+    return resolved
+
+
+def _ensure_csv_header(path, fieldnames):
+    """If an existing CSV is missing newly added columns, rewrite it cleanly preserving all rows."""
+    if not path.exists() or path.stat().st_size == 0:
+        return
+    with path.open("r", newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        existing_fields = reader.fieldnames or []
+        if all(col in existing_fields for col in fieldnames):
+            return
+        rows = list(reader)
+    with path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for r in rows:
+            writer.writerow({col: r.get(col, "") for col in fieldnames})
+
+
+def save_job_row(csv_file, title, company, href, score_result, extra_fields=None, fieldnames=None):
     """Append a job to csv_file, once per URL. Returns (row, is_new)."""
     score_result = score_result or {}
+    cols = fieldnames or JOB_CSV_FIELDS
     row = {
         "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "title": title,
@@ -2197,26 +2304,40 @@ def save_job_row(csv_file, title, company, href, score_result):
         "reason": score_result.get("reason", ""),
         "url": href,
     }
+    if extra_fields:
+        row.update(extra_fields)
 
     path = Path(csv_file)
     is_new_file = not path.exists()
     if not is_new_file:
+        _ensure_csv_header(path, cols)
         with path.open(newline="", encoding="utf-8") as f:
             if any(saved.get("url") == href for saved in csv.DictReader(f)):
                 print(f"  Job already saved in {path}")
                 return row, False
 
     with path.open("a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=JOB_CSV_FIELDS)
+        writer = csv.DictWriter(f, fieldnames=cols)
         if is_new_file:
             writer.writeheader()
-        writer.writerow(row)
+        writer.writerow({col: row.get(col, "") for col in cols})
     print(f"  Saved job to {path}")
     return row, True
 
 
-def save_company_site_job(run, title, company, href, score_result):
-    row, _ = save_job_row(COMPANY_SITE_JOBS_FILE, title, company, href, score_result)
+def save_company_site_job(run, title, company, href, score_result, company_site_url=""):
+    ats_type = _detect_ats_type(company_site_url)
+    if company_site_url:
+        print(f"  External URL: {company_site_url} | ATS: {ats_type}")
+    row, _ = save_job_row(
+        COMPANY_SITE_JOBS_FILE,
+        title,
+        company,
+        href,
+        score_result,
+        extra_fields={"company_site_url": company_site_url, "ats_type": ats_type},
+        fieldnames=COMPANY_SITE_CSV_FIELDS,
+    )
     run["company_site_jobs"].append(row)
 
 
@@ -2273,7 +2394,8 @@ def apply_to_single_job(driver, run, title, href, wait_timeout=20):
             reason = classify_missing_apply_button(driver)
             if reason == "skipped_company_site":
                 print("  Skipping: Apply redirects to company site")
-                save_company_site_job(run, title, company, href, score_result)
+                ext_url = extract_company_site_url(driver)
+                save_company_site_job(run, title, company, href, score_result, company_site_url=ext_url)
             elif reason == "skipped_already_applied":
                 print("  Skipping: already applied to this job")
             else:
@@ -2285,7 +2407,8 @@ def apply_to_single_job(driver, run, title, href, wait_timeout=20):
 
         if is_company_site_apply(apply_buttons):
             print("  Skipping: Apply redirects to company site")
-            save_company_site_job(run, title, company, href, score_result)
+            ext_url = extract_company_site_url(driver)
+            save_company_site_job(run, title, company, href, score_result, company_site_url=ext_url)
             return "skipped_company_site"
 
         clicked = False

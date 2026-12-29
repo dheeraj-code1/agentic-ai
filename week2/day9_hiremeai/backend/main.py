@@ -7,6 +7,8 @@ from dotenv import load_dotenv
 from groq import Groq, APIConnectionError, APITimeoutError, RateLimitError
 from pydantic import BaseModel, ConfigDict
 from typing import Literal
+import csv
+from datetime import datetime
 import json
 import re
 import time
@@ -16,9 +18,11 @@ import threading
 from read_file import read_resume
 from jobD import jobD_parser
 from resume_parser import resume_parser
+from field_rules import CANDIDATE_PROFILE, resolve_field
 
 
-load_dotenv()
+BACKEND_DIR = Path(__file__).resolve().parent
+load_dotenv(BACKEND_DIR / ".env")
 my_api_key = os.getenv("GROQ_API_KEY")
 my_api_key_2 = (os.getenv("GROQ_API_KEY_2") or "").strip() or None
 
@@ -52,7 +56,7 @@ model='openai/gpt-oss-20b'
 
 resume_path = "/home/lp-399/Downloads/resume/pdfs/dheeraj_baghel_resume_21Nov.pdf"
 
-file_path = "profile.json"
+file_path = str(BACKEND_DIR / "profile.json")
 
 
 def _profile_needs_parse(profile_file: str, target_resume: str) -> bool:
@@ -93,7 +97,7 @@ Degree: B.Tech in Electrical Engineering, Specialization: Computer Science, 8.8 
 Institute: DayalBagh Educational Institute, Agra
 
 Current Location: Noida
-Preferred Location: Noida, Gurgaon, Delhi,  Mumbai, Pune, Bangalore, any location in India
+Preferred Location: North India preferred (Noida, Gurgaon/Gurugram, Delhi NCR, Greater Noida, Faridabad, Ghaziabad, Chandigarh, Jaipur) and Remote; open to other India locations if strong match
 Work Mode: Open to onsite, hybrid and remote
 Willing to travel: Yes
 Willing to relocate: Yes
@@ -101,11 +105,11 @@ Passport: No
 Gaps in education/career: No
 Backlogs: No
 
-Current CTC: 5.5 LPA (all fixed, no variable)
+Current CTC: 5.2 LPA (all fixed, no variable)
 Expected CTC: 10 LPA
 Offers in hand: No (interviews in pipeline)
 
-Notice period: 60 days (negotiable up to 45 days)
+Notice period: 45 days (currently serving notice, negotiable)
 Currently serving notice: Yes (for LWD calculate by adding 45 days to the current date)
 
 Total experience: ~2 years (~1.9 years full-time since Feb 2025 + 5 months internship Apr-Aug 2024, ~2.3 years including internship)
@@ -186,12 +190,83 @@ class ScoreResponse(BaseModel):
     verdict: Literal["strong match", "good match", "partial match", "weak match"]
     reason: str
 
+
+class PitchRequest(BaseModel):
+    company: str = ""
+    title: str = ""
+    job_description: str
+    hiring_manager: str = ""
+    max_words: int = 50
+
+
+class PitchResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pitch: str
+
+
+class FormFieldItem(BaseModel):
+    id: str
+    label: str
+    field_type: str = "text"
+    options: list[str] = []
+
+
+class FillFieldsRequest(BaseModel):
+    company: str = ""
+    title: str = ""
+    job_description: str = ""
+    fields: list[FormFieldItem]
+
+
+class FillFieldAnswer(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    value: str
+
+
+class FillFieldsBatchResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    answers: list[FillFieldAnswer]
+
+
+class FillFieldsResponse(BaseModel):
+    answers: dict[str, str]
+    resolved_by_rules: list[str]
+    resolved_by_llm: list[str]
+
+
 app = FastAPI()
 
 
 @app.get("/")
 def home():
     return {"message": "HireMeAI"}
+
+
+@app.get("/health")
+def health():
+    return {
+        "status": "ok",
+        "endpoints": [
+            "/health",
+            "/profile",
+            "/score",
+            "/chat_naukari",
+            "/pitch",
+            "/fill_fields",
+        ],
+    }
+
+
+@app.get("/profile")
+def get_profile():
+    return {
+        **CANDIDATE_PROFILE,
+        "resume_path": resume_path,
+    }
 
 
 @app.post("/chat")
@@ -226,11 +301,64 @@ def chat(request:ChatRequest):
     2. If you are not sure about the answer, say "I am not sure about information related to this question, please conect with him on the email or phone number. Also provide the email and phone number in the answer."
 
     """
-    return StreamingResponse(ask_question(system_prompt,request.question),media_type="text/event-stream")
+    def _stream_and_log():
+        chunks = []
+        for delta in ask_question(system_prompt, request.question):
+            chunks.append(delta)
+            yield delta
+        _log_naukri_qa(raw_q, "".join(chunks), source="llm")
+
+    return StreamingResponse(_stream_and_log(), media_type="text/event-stream")
+
+
+def _log_naukri_qa(question: str, answer: str, source: str) -> None:
+    """Append Naukri /chat_naukari Q&A into the shared logs/filled_fields.{csv,jsonl} audit log."""
+    logs_dir = BACKEND_DIR.parent / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    csv_path = logs_dir / "filled_fields.csv"
+    jsonl_path = logs_dir / "filled_fields.jsonl"
+    cols = [
+        "timestamp", "platform", "company", "job_title", "job_url",
+        "field_id", "field_label", "field_type", "options",
+        "answer_filled", "source", "status",
+    ]
+    q_clean = re.sub(r"\s+", " ", (question or "")).strip()
+    a_clean = re.sub(r"\s+", " ", (answer or "")).strip()
+    ftype = "select" if q_clean.upper().startswith("SELECT QUESTION") else "text"
+    row = {
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "platform": "naukri",
+        "company": "",
+        "job_title": "",
+        "job_url": "",
+        "field_id": "naukri_chat",
+        "field_label": q_clean[:400],
+        "field_type": ftype,
+        "options": "",
+        "answer_filled": a_clean[:400],
+        "source": source,
+        "status": "filled",
+    }
+    write_header = not csv_path.exists() or csv_path.stat().st_size == 0
+    with csv_path.open("a", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=cols)
+        if write_header:
+            w.writeheader()
+        w.writerow(row)
+    with jsonl_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
 @app.post("/chat_naukari")
 def chat_naukari(request:ChatRequest):
+    # Tier-1 stateless deterministic check for TYPING QUESTION (0 LLM tokens)
+    raw_q = (request.question or "").strip()
+    if raw_q.upper().startswith("TYPING QUESTION"):
+        deterministic = resolve_field(raw_q, field_type="text")
+        if deterministic is not None:
+            print(f"\n[RULES HIT] {raw_q[:80]} -> {deterministic}")
+            _log_naukri_qa(raw_q, deterministic, source="rules")
+            return StreamingResponse(iter([deterministic]), media_type="text/event-stream")
 
     with open(file_path, "r") as f:
         raw_resume_text = json.load(f)
@@ -274,7 +402,14 @@ def chat_naukari(request:ChatRequest):
 
     
 
-    return StreamingResponse(ask_question(system_prompt,request.question),media_type="text/event-stream")
+    def _stream_and_log():
+        chunks = []
+        for delta in ask_question(system_prompt, request.question):
+            chunks.append(delta)
+            yield delta
+        _log_naukri_qa(raw_q, "".join(chunks), source="llm")
+
+    return StreamingResponse(_stream_and_log(), media_type="text/event-stream")
 
 
 REASON_MAX_CHARS = 100
@@ -427,3 +562,176 @@ def score_resume(request: ScoreRequest):
             time.sleep(attempt)
 
     raise HTTPException(status_code=502, detail=f"score failed after retries: {last_error}")
+
+
+_BANNED_PITCH_WORDS = ("excited", "thrilled", "passionate", "delighted", "aligns", "delve")
+
+
+def _clean_pitch(text: str, max_words: int) -> str:
+    cleaned = re.sub(r"\s+", " ", (text or "")).strip().strip('"').strip("'")
+    words = cleaned.split()
+    if len(words) > max_words + 10:
+        cleaned = " ".join(words[: max_words + 10]).rstrip(",;:") + "."
+    return cleaned
+
+
+@app.post("/pitch", response_model=PitchResponse)
+def generate_pitch(request: PitchRequest):
+    with open(file_path, "r") as f:
+        raw_resume_text = json.load(f)
+
+    greeting = f"Hi {request.hiring_manager.split()[0]}," if request.hiring_manager.strip() else "Hi,"
+    system_prompt = f"""
+You write ultra-concise, human-sounding startup application notes for Wellfound.
+Use ONLY facts from the resume and personal information below. Never invent skills or metrics.
+
+RESUME:
+{raw_resume_text}
+
+PERSONAL INFORMATION:
+{personal_informations}
+
+## Strict Rules
+- Exactly 2 blunt sentences, under {request.max_words} words total.
+- Start with "{greeting}"
+- NEVER use AI fluff words: {", ".join(_BANNED_PITCH_WORDS)}, "eager", "synergy", "leverage", "humbled".
+- Match the proof point to the startup's domain:
+  * E-commerce / scraping / data-intelligence -> lead with 15+ e-commerce ingestion pipelines (20M+ URLs/day, 99%+ success) + PySpark ETL.
+  * Analytics / warehouse / Databricks / general data -> lead with 20M+ rows/day PySpark ETL on AWS/GCP (35% runtime cut) + Databricks/Delta Lake Medallion ELT (Auto Loader, Unity Catalog, 5 Gold models).
+  * AI / GenAI -> lead with 20M+ rows/day data pipelines + sub-200ms FastAPI + LangChain/LangGraph/ChromaDB video RAG pipeline.
+- Sentence 2 must mention 1 concrete stack match to the JD and end with: "Currently serving notice (45 days, negotiable) — happy to share a quick walkthrough."
+- Return ONLY valid JSON: {{"pitch": "<text>"}}
+"""
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {
+            "role": "user",
+            "content": (
+                f"Company: {request.company or 'Startup'}\n"
+                f"Role: {request.title or 'Data Engineer'}\n"
+                f"Job description:\n{request.job_description[:3000]}"
+            ),
+        },
+    ]
+    response_format = {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "PitchResponse",
+            "strict": True,
+            "schema": PitchResponse.model_json_schema(),
+        },
+    }
+    try:
+        response = get_client().chat.completions.create(
+            model=model,
+            messages=messages,
+            response_format=response_format,
+            temperature=0.2,
+            reasoning_effort="low",
+            max_completion_tokens=512,
+        )
+        parsed = PitchResponse.model_validate_json(response.choices[0].message.content)
+        parsed.pitch = _clean_pitch(parsed.pitch, request.max_words)
+        return parsed
+    except RateLimitError as e:
+        raise HTTPException(
+            status_code=429,
+            detail="groq rate limit exceeded; stop applying until tokens reset",
+        ) from e
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"pitch generation failed: {e}") from e
+
+
+@app.post("/fill_fields", response_model=FillFieldsResponse)
+def fill_fields(request: FillFieldsRequest):
+    answers: dict[str, str] = {}
+    resolved_by_rules: list[str] = []
+    unresolved: list[FormFieldItem] = []
+
+    for field in request.fields:
+        val = resolve_field(field.label, field_type=field.field_type, options=field.options or None)
+        if val is not None:
+            answers[field.id] = val
+            resolved_by_rules.append(field.id)
+        else:
+            unresolved.append(field)
+
+    resolved_by_llm: list[str] = []
+    if unresolved:
+        with open(file_path, "r") as f:
+            raw_resume_text = json.load(f)
+
+        fields_payload = [
+            {
+                "id": f.id,
+                "label": f.label,
+                "field_type": f.field_type,
+                "options": f.options,
+            }
+            for f in unresolved
+        ]
+        system_prompt = f"""
+You fill out job application form fields accurately using ONLY the candidate's resume and personal information.
+Never invent skills, companies, or degrees.
+
+RESUME:
+{raw_resume_text}
+
+PERSONAL INFORMATION:
+{personal_informations}
+
+## Output Rules
+- Return ONLY valid JSON matching the schema: {{"answers": [{{"id": "<field_id>", "value": "<answer>"}}]}}
+- If a field has non-empty "options", pick ONE exact string from "options".
+- If field_type is "number", return ONLY a plain number (e.g. "2", "45", "520000").
+- Keep text answers concise (1-2 short sentences max; single line for short fields).
+- For skills not in the resume, answer "0" (numeric) or "No" / "Less than 1 year" honestly.
+- Notice period is 45 days (currently serving notice, negotiable). Current CTC is 5.2 LPA; Expected CTC is 10 LPA.
+"""
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {
+                "role": "user",
+                "content": (
+                    f"Company: {request.company or 'Not provided'}\n"
+                    f"Role: {request.title or 'Data Engineer'}\n"
+                    f"JD snippet: {(request.job_description or '')[:2000]}\n\n"
+                    f"Fields to fill:\n{json.dumps(fields_payload, ensure_ascii=False)}"
+                ),
+            },
+        ]
+        response_format = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "FillFieldsBatchResponse",
+                "strict": True,
+                "schema": FillFieldsBatchResponse.model_json_schema(),
+            },
+        }
+        try:
+            response = get_client().chat.completions.create(
+                model=model,
+                messages=messages,
+                response_format=response_format,
+                temperature=0,
+                reasoning_effort="low",
+                max_completion_tokens=1536,
+            )
+            batch = FillFieldsBatchResponse.model_validate_json(response.choices[0].message.content)
+            for item in batch.answers:
+                if item.id and item.value is not None:
+                    answers[item.id] = item.value.strip()
+                    resolved_by_llm.append(item.id)
+        except RateLimitError as e:
+            raise HTTPException(
+                status_code=429,
+                detail="groq rate limit exceeded; stop applying until tokens reset",
+            ) from e
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"fill_fields failed: {e}") from e
+
+    return FillFieldsResponse(
+        answers=answers,
+        resolved_by_rules=resolved_by_rules,
+        resolved_by_llm=resolved_by_llm,
+    )

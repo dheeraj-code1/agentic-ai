@@ -1,6 +1,8 @@
 import csv
 import html as html_lib
 import os
+import shutil
+import subprocess
 import sys
 import webbrowser
 from datetime import datetime
@@ -328,6 +330,22 @@ def open_report_in_browser(report_path):
     ):
         print(f"No display detected; open the report manually: {report_uri}")
         return False
+
+    # Open directly in Chrome/Chromium so OS text/html handlers (e.g. Wispr Flow) don't hijack reports
+    for browser_bin in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "firefox"):
+        bin_path = shutil.which(browser_bin)
+        if bin_path:
+            try:
+                subprocess.Popen(
+                    [bin_path, report_uri],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                print(f"Opened HTML report in {browser_bin}: {report_uri}")
+                return True
+            except OSError:
+                continue
 
     opened = webbrowser.open(report_uri, new=2)
     if opened:

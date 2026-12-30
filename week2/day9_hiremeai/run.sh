@@ -94,7 +94,7 @@ INTERRUPTED=0
 cleanup() {
     kill "$BACKEND_PID" 2>/dev/null || true
     wait "$BACKEND_PID" 2>/dev/null || true
-    for dport in 9222 9223 9224; do
+    for dport in 9322 9323 9324; do
         pkill -f -- "--remote-debugging-port=$dport" 2>/dev/null || true
     done
 }

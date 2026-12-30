@@ -184,7 +184,7 @@ def _is_port_open(port: int, host: str = "127.0.0.1") -> bool:
 _MANAGED_CHROME_PROCS: dict[int, subprocess.Popen] = {}
 
 
-def connect_or_launch_chrome(profile_name: str, debug_port: int = 9222) -> webdriver.Chrome:
+def connect_or_launch_chrome(profile_name: str, debug_port: int = 9322) -> webdriver.Chrome:
     """Launch a real OS Chrome process on debug_port (if not running) and attach Selenium.
 
     Attaching via debuggerAddress avoids Cloudflare cdc_ leaks on initial navigation

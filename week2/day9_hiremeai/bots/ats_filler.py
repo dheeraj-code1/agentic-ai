@@ -379,7 +379,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--url", default="", help="Optional single direct ATS URL to autofill")
     p.add_argument("--review", action="store_true", help="Pause before Submit for manual review (default: auto-submit)")
     p.add_argument("--dry-run", action="store_true", help="Fill form fields without clicking Submit")
-    p.add_argument("--port", type=int, default=9224, help="Chrome remote-debugging port")
+    p.add_argument("--port", type=int, default=9324, help="Chrome remote-debugging port")
     p.add_argument("--no-report", action="store_true", help="Do not open HTML report after run")
     return p.parse_args(argv)
 

@@ -178,7 +178,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-apply", type=int, default=15, help="Max jobs to apply to per run")
     p.add_argument("--review", action="store_true", help="Pause for manual review before clicking Apply (default: auto-submit)")
     p.add_argument("--dry-run", action="store_true", help="Score opportunities without clicking Apply")
-    p.add_argument("--port", type=int, default=9223, help="Chrome remote-debugging port")
+    p.add_argument("--port", type=int, default=9323, help="Chrome remote-debugging port")
     p.add_argument("--no-report", action="store_true", help="Do not open HTML report after run")
     return p.parse_args(argv)
 

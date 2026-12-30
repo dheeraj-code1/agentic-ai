@@ -1,5 +1,7 @@
+import argparse
 import csv
 import html as html_lib
+import json
 import os
 import shutil
 import subprocess
@@ -366,7 +368,31 @@ def save_and_open_job_report(
     output_dir=None,
     open_in_browser=True,
 ):
-    """Save an HTML summary of one bot run and open it in the browser."""
+    """Save an HTML summary of one bot run and open it in the browser.
+
+    When HIREMEAI_COMBINED_REPORT_DIR is set (by run.sh --platform all), writes a
+    JSON fragment instead so run.sh builds ONE single combined HTML report at the end.
+    """
+    combined_dir = (os.environ.get("HIREMEAI_COMBINED_REPORT_DIR") or "").strip()
+    if combined_dir:
+        plat = (os.environ.get("HIREMEAI_PLATFORM") or "unknown").strip()
+        target = Path(combined_dir)
+        target.mkdir(parents=True, exist_ok=True)
+        frag_path = target / f"{plat}.json"
+        payload = {
+            "platform": plat,
+            "counts": dict(counts or {}),
+            "applied_jobs": list(applied_jobs or []),
+            "company_site_jobs": list(company_site_jobs or []),
+            "attempts": int(attempts or 0),
+            "pages_visited": int(pages_visited or 0),
+            "company_site_csv": str(company_site_csv) if company_site_csv else None,
+            "applied_csv": str(applied_csv) if applied_csv else None,
+        }
+        frag_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"[REPORT] Saved {plat} summary fragment for single combined HTML report.")
+        return frag_path
+
     now = datetime.now()
     html_content = build_job_report_html(
         counts,
@@ -392,26 +418,116 @@ def save_and_open_job_report(
     return report_path
 
 
+def build_combined_report_from_dir(fragments_dir, output_dir=None, open_in_browser=True):
+    """Merge per-platform JSON fragments into ONE single HTML report and open it once."""
+    fdir = Path(fragments_dir)
+    order = {"naukri": 0, "wellfound": 1, "instahyre": 2, "ats": 3}
+    frag_files = sorted(fdir.glob("*.json"), key=lambda p: (order.get(p.stem, 99), p.stem))
+    if not frag_files:
+        print("[REPORT] No platform fragments found to combine.")
+        return None
+
+    merged_counts = {k: 0 for k in COUNT_LABELS}
+    merged_applied = []
+    merged_company_site = []
+    total_attempts = 0
+    total_pages = 0
+    platform_summaries = []
+    last_company_csv = None
+    last_applied_csv = None
+
+    for fp in frag_files:
+        data = json.loads(fp.read_text(encoding="utf-8"))
+        plat = data.get("platform", fp.stem)
+        c = data.get("counts") or {}
+        for k in COUNT_LABELS:
+            merged_counts[k] = merged_counts.get(k, 0) + int(c.get(k, 0))
+        total_attempts += int(data.get("attempts", 0))
+        total_pages += int(data.get("pages_visited", 0))
+        if data.get("company_site_csv"):
+            last_company_csv = data["company_site_csv"]
+        if data.get("applied_csv"):
+            last_applied_csv = data["applied_csv"]
+
+        for j in data.get("applied_jobs") or []:
+            item = dict(j)
+            item["company"] = f"[{plat}] {item.get('company') or ''}".strip()
+            merged_applied.append(item)
+        for j in data.get("company_site_jobs") or []:
+            item = dict(j)
+            item["company"] = f"[{plat}] {item.get('company') or ''}".strip()
+            merged_company_site.append(item)
+
+        platform_summaries.append(
+            f"<tr><td><strong>{html_lib.escape(plat)}</strong></td>"
+            f"<td class=\"num\">{int(c.get('applied', 0))}</td>"
+            f"<td class=\"num\">{int(data.get('attempts', 0))}</td>"
+            f"<td class=\"num\">{int(c.get('skipped_company_site', 0))}</td>"
+            f"<td class=\"num\">{int(c.get('skipped_low_score', 0))}</td>"
+            f"<td class=\"num\">{int(c.get('failed', 0))}</td></tr>"
+        )
+
+    now = datetime.now()
+    html_content = build_job_report_html(
+        merged_counts,
+        merged_applied,
+        merged_company_site,
+        total_attempts,
+        total_pages,
+        company_site_csv=last_company_csv,
+        applied_csv=last_applied_csv,
+        generated_at=now,
+    )
+
+    plat_section = (
+        "<section>"
+        "<h2>Platform Breakdown</h2>"
+        '<div class="table-wrap"><table>'
+        "<thead><tr><th>Platform</th><th>Applied</th><th>Checked</th>"
+        "<th>Company Site</th><th>Low Score</th><th>Failed</th></tr></thead>"
+        f"<tbody>{''.join(platform_summaries)}</tbody>"
+        "</table></div></section>"
+    )
+    html_content = html_content.replace("<section>", plat_section + "\n    <section>", 1)
+
+    target_dir = Path(output_dir) if output_dir else REPORTS_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+    report_path = target_dir / f"job_report_{now.strftime('%Y-%m-%d_%H-%M-%S')}.html"
+    report_path.write_text(html_content, encoding="utf-8")
+    print(f"Combined HTML report saved to: {report_path}")
+
+    if open_in_browser:
+        open_report_in_browser(report_path)
+    return report_path
+
+
 if __name__ == "__main__":
-    sample_counts = {"applied": 1, "skipped_company_site": 1}
-    sample_applied = [
-        {
-            "title": "Data Engineer",
-            "company": "Example Corp",
-            "score": 82,
-            "verdict": "strong match",
-            "reason": "Python, SQL, Spark",
-            "url": "https://www.naukri.com",
-        }
-    ]
-    sample_company = [
-        {
-            "title": "Senior Data Engineer",
-            "company": "Sample Labs",
-            "score": 68,
-            "verdict": "partial match",
-            "reason": "Good ETL; missing Java",
-            "url": "https://www.naukri.com",
-        }
-    ]
-    save_and_open_job_report(sample_counts, sample_applied, sample_company, 2, 1)
+    parser = argparse.ArgumentParser(description="HireMeAI HTML Report Generator")
+    parser.add_argument("--combine", default="", help="Combine platform JSON fragments from this directory")
+    parser.add_argument("--no-open", action="store_true", help="Do not open report in browser")
+    cli_args = parser.parse_args()
+    if cli_args.combine:
+        build_combined_report_from_dir(cli_args.combine, open_in_browser=not cli_args.no_open)
+    else:
+        sample_counts = {"applied": 1, "skipped_company_site": 1}
+        sample_applied = [
+            {
+                "title": "Data Engineer",
+                "company": "Example Corp",
+                "score": 82,
+                "verdict": "strong match",
+                "reason": "Python, SQL, Spark",
+                "url": "https://www.naukri.com",
+            }
+        ]
+        sample_company = [
+            {
+                "title": "Senior Data Engineer",
+                "company": "Sample Labs",
+                "score": 68,
+                "verdict": "partial match",
+                "reason": "Good ETL; missing Java",
+                "url": "https://www.naukri.com",
+            }
+        ]
+        save_and_open_job_report(sample_counts, sample_applied, sample_company, 2, 1)

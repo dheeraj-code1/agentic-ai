@@ -196,6 +196,8 @@ def resolve_field(
         return prof["linkedin"]
     if "github" in norm or "git hub" in norm:
         return prof["github"]
+    if re.search(r"\b(portfolio|personal\s+website|website)\b", norm):
+        return prof["github"]
     if re.search(r"\b(current\s+company|current\s+employer|current\s+organization)\b", norm):
         return prof["current_company"]
     if re.search(r"\b(current\s+(job\s+)?title|current\s+role|current\s+designation)\b", norm):

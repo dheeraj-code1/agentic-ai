@@ -271,6 +271,26 @@ class TestAdaptersAndHelpers(unittest.TestCase):
         self.assertIsNotNone(picked)
         self.assertEqual(picked.text, "India +91")
 
+    def test_combined_single_html_report(self):
+        from utils.report import build_combined_report_from_dir, save_and_open_job_report
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            frag_dir = Path(tmp) / "frags"
+            out_dir = Path(tmp) / "out"
+            with patch.dict(os.environ, {"HIREMEAI_COMBINED_REPORT_DIR": str(frag_dir), "HIREMEAI_PLATFORM": "naukri"}):
+                save_and_open_job_report({"applied": 2}, [{"title": "DE", "company": "CoA", "score": 85}], [], 5, 1, open_in_browser=False)
+            with patch.dict(os.environ, {"HIREMEAI_COMBINED_REPORT_DIR": str(frag_dir), "HIREMEAI_PLATFORM": "wellfound"}):
+                save_and_open_job_report({"applied": 1}, [{"title": "AI DE", "company": "CoB", "score": 80}], [], 3, 1, open_in_browser=False)
+
+            combined = build_combined_report_from_dir(frag_dir, output_dir=out_dir, open_in_browser=False)
+            self.assertIsNotNone(combined)
+            self.assertEqual(len(list(out_dir.glob("*.html"))), 1)
+            html_txt = combined.read_text(encoding="utf-8")
+            self.assertIn("Platform Breakdown", html_txt)
+            self.assertIn("[naukri] CoA", html_txt)
+            self.assertIn("[wellfound] CoB", html_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

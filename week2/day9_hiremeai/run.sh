@@ -71,6 +71,8 @@ run_one_platform() {
     echo "============================================================"
     (
         cd "$workdir"
+        HIREMEAI_PLATFORM="$plat" \
+        HIREMEAI_COMBINED_REPORT_DIR="$COMBINED_REPORT_DIR" \
         API_BASE_URL="http://127.0.0.1:$PORT" \
         CHAT_API_URL="http://127.0.0.1:$PORT/chat_naukari" \
         SCORE_API_URL="http://127.0.0.1:$PORT/score" \
@@ -88,6 +90,11 @@ for arg in "${BOT_ARGS[@]}"; do
     fi
 done
 
+COMBINED_REPORT_DIR=""
+if [[ "${#PLATFORMS[@]}" -gt 1 ]]; then
+    COMBINED_REPORT_DIR="$(mktemp -d /tmp/hiremeai_report_XXXXXX)"
+fi
+
 (cd "$ROOT/backend" && exec uv run uvicorn main:app --port "$PORT") &
 BACKEND_PID=$!
 INTERRUPTED=0
@@ -97,6 +104,9 @@ cleanup() {
     for dport in 9322 9323 9324; do
         pkill -f -- "--remote-debugging-port=$dport" 2>/dev/null || true
     done
+    if [[ -n "$COMBINED_REPORT_DIR" && -d "$COMBINED_REPORT_DIR" ]]; then
+        rm -rf "$COMBINED_REPORT_DIR" 2>/dev/null || true
+    fi
 }
 on_interrupt() {
     INTERRUPTED=1
@@ -139,5 +149,9 @@ for plat in "${PLATFORMS[@]}"; do
         OVERALL_RC=1
     fi
 done
+
+if [[ -n "$COMBINED_REPORT_DIR" && -d "$COMBINED_REPORT_DIR" ]]; then
+    (cd "$ROOT" && uv run python utils/report.py --combine "$COMBINED_REPORT_DIR")
+fi
 
 exit "$OVERALL_RC"
